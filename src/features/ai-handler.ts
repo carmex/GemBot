@@ -60,6 +60,18 @@ export interface AIResponse {
     totalTokens?: number;
 }
 
+export function isUnhelpfulSiteRefusal(text: string): boolean {
+    if (!text || typeof text !== 'string') return false;
+    const patterns = [
+        /(?:site|website|page|article|document)\s+(?:fetched|provided)?\s*(?:does not|doesn't|did not|didn't|does not appear to)\s+(?:contain|mention|have|provide|include)/i,
+        /(?:the\s+)?(?:fetched|provided)?\s*(?:site|website|page|article|document|content)\s+(?:does not|doesn't|did not|didn't)\s+(?:contain|mention|have|provide|include)/i,
+        /(?:cannot|can't|unable to|could not|couldn't)\s+(?:answer|find|determine|verify|provide).*(?:site|website|page|provided text|fetched|article|link)/i,
+        /based on the (?:provided|fetched|given) (?:website|site|article|page|text|content|link),?\s*(?:there is no|it does not|it doesn't|I cannot|I can't|I am unable|I could not|information is not)/i,
+        /(?:not enough|insufficient) information (?:in|on|from) the (?:fetched|provided)?\s*(?:website|site|page|article)/i
+    ];
+    return patterns.some(pattern => pattern.test(text));
+}
+
 export class AIHandler {
     public app: App;
     public auth: GoogleAuth;
@@ -259,7 +271,7 @@ export class AIHandler {
 
                 const webTool: LLMTool = {
                     name: "fetch_url_content",
-                    description: "Fetches the textual content from a given URL. Useful for reading the content of a search result link.",
+                    description: "Fetches the textual content from a given URL. Useful for reading the content of a search result link. If a fetched page does not contain the required information or is inaccessible, you can fetch an alternative URL from your search results up to the allowed maximum attempts.",
                     parameters: {
                         type: "object",
                         properties: {
@@ -289,7 +301,7 @@ export class AIHandler {
 
                 const searchTool: LLMTool = {
                     name: "web_search",
-                    description: "Use this tool to perform a Google search to find up-to-date information or to answer questions about topics you don't know about. It returns a list of search results with titles, snippets, and links. Workflow: For complex questions, first use web_search. Then review the results and optionally call fetch_url_content for promising sources. Always cite sources.",
+                    description: "Use this tool to perform a Google search to find up-to-date information or to answer questions about topics you don't know about. It returns a list of search results with titles, snippets, and links. Workflow: First search, then call fetch_url_content on the most relevant link. If the page is unhelpful or lacks information, try alternative result links before falling back to your knowledge. Always cite sources.",
                     parameters: {
                         type: "object",
                         properties: {
@@ -449,6 +461,9 @@ If the user asks for a summary or current state, base it ONLY on the saved RPG c
                 const maxIterations = 10;
                 let totalTokens = 0;
                 const executedSideEffectTools = new Map<string, Part>();
+                const maxFetchAttempts = config.search?.maxFetchAttempts || 3;
+                let fetchAttempts = 0;
+                const fetchedUrls = new Set<string>();
 
                 // Initial call
                 try {
@@ -499,6 +514,48 @@ If the user asks for a summary or current state, base it ONLY on the saved RPG c
                         }
                         seenInThisIteration.add(callKey);
 
+                        if (tc.name === 'fetch_url_content') {
+                            const rawUrl = ((tc.arguments as any)?.url || '').trim();
+                            if (rawUrl && fetchedUrls.has(rawUrl)) {
+                                console.log(`[Tool] Duplicate fetch URL requested: ${rawUrl}`);
+                                const duplicateResp: any = {
+                                    functionResponse: {
+                                        name: tc.name,
+                                        response: {
+                                            error: 'URL has already been fetched. Please select a different result link from the search results or formulate your answer.'
+                                        }
+                                    }
+                                };
+                                if (tc.id) {
+                                    duplicateResp.functionResponse.id = tc.id;
+                                }
+                                toolResponses.push(duplicateResp);
+                                continue;
+                            }
+
+                            if (fetchAttempts >= maxFetchAttempts) {
+                                console.log(`[Tool] Maximum fetch attempts reached (${maxFetchAttempts}) for: ${rawUrl}`);
+                                const limitResp: any = {
+                                    functionResponse: {
+                                        name: tc.name,
+                                        response: {
+                                            error: 'Maximum fetch attempts reached. Please formulate your answer using your own knowledge and the search results available.'
+                                        }
+                                    }
+                                };
+                                if (tc.id) {
+                                    limitResp.functionResponse.id = tc.id;
+                                }
+                                toolResponses.push(limitResp);
+                                continue;
+                            }
+
+                            fetchAttempts++;
+                            if (rawUrl) {
+                                fetchedUrls.add(rawUrl);
+                            }
+                        }
+
                         try {
                             const sideEffectTools = ['generate_image', 'update_rpg_context', 'set_reminder'];
                             // Also include MCP tools that post feedback as side-effectful
@@ -521,6 +578,15 @@ If the user asks for a summary or current state, base it ONLY on the saved RPG c
                             console.log(`[Tool] Calling tool "${tc.name}" with args:`, JSON.stringify(tc.arguments));
                             const resp = await this.executeTool(tc.name, tc.arguments, channelId, threadTs, userId);
                             console.log(`[Tool] Result for "${tc.name}":`, JSON.stringify(resp.functionResponse?.response));
+
+                            // Bound content length for fetch_url_content to prevent context window overflow
+                            if (tc.name === 'fetch_url_content' && resp.functionResponse?.response) {
+                                const respObj = resp.functionResponse.response as any;
+                                if (typeof respObj.content === 'string' && respObj.content.length > 15000) {
+                                    respObj.content = respObj.content.substring(0, 15000) + '\n... [Content truncated to 15,000 characters]';
+                                }
+                            }
+
                             if (tc.id && resp.functionResponse) {
                                 (resp.functionResponse as any).id = tc.id;
                             }
@@ -571,71 +637,54 @@ If the user asks for a summary or current state, base it ONLY on the saved RPG c
                         return { text: confirmation, confidence: 1.0, totalTokens: totalTokens };
                     }
 
-                    // Handle fetch_url_content summarization
-                    const fetchUrlResponse = toolResponses.find(r => (r as any).functionResponse?.name === 'fetch_url_content');
-                    if (fetchUrlResponse && !(fetchUrlResponse as any).functionResponse.response.error) {
-                        console.log(`[Debug] fetch_url_content detected in iteration ${iteration}; entering summarization pipeline`);
-                        const responseBody = (fetchUrlResponse as any).functionResponse.response;
-
-                        const fetchedContent = responseBody.content;
-                        if (!fetchedContent) {
-                            console.warn(`[Debug] fetch_url_content returned no content and no error.`);
-                            finalNarrative += `\n\n[System: Failed to fetch URL content. No content returned.]\n\n`;
-                            break;
+                    // Add narrative and tool results to history
+                    const narrativePrefix = (currentResponse.text || '').trim();
+                    // Need to reconstruct the turn history:
+                    // 1. The user's question (only if it's the first iteration and not already in history)
+                    if (iteration === 1) {
+                        if (typeof question === 'string') {
+                            (historyForProvider as Content[]).push({ role: 'user', parts: [{ text: question }] });
+                        } else {
+                            (historyForProvider as Content[]).push({ role: 'user', parts: question });
                         }
+                    }
 
-                        const summary = await this.summarizer!.summarizeText(fetchedContent, typeof question === 'string' ? question : 'Image analysis request');
-                        finalNarrative += (summary || '').trim() + '\n\n';
-                        alreadySummarized = true;
+                    // 2. The model's response (which triggered the tools)
+                    const modelParts: Part[] = [];
+                    if (narrativePrefix) {
+                        modelParts.push({ text: narrativePrefix });
+                    }
+                    if (toolCalls && toolCalls.length > 0) {
+                        toolCalls.forEach((tc: LLMToolCall) => {
+                            modelParts.push({ functionCall: { name: tc.name, args: tc.arguments } });
+                        });
+                    }
+                    (historyForProvider as Content[]).push({ role: 'model', parts: modelParts });
 
-                        // Break out of the loop after handling fetch_url_content to prevent infinite loops
-                        console.log(`[Debug] fetch_url_content summarization completed, breaking out of tool loop`);
-                        break;
-                    } else {
-                        // Add narrative and tool results to history
-                        const narrativePrefix = (currentResponse.text || '').trim();
-                        // Need to reconstruct the turn history:
-                        // 1. The user's question (only if it's the first iteration and not already in history)
-                        if (iteration === 1) {
-                            if (typeof question === 'string') {
-                                (historyForProvider as Content[]).push({ role: 'user', parts: [{ text: question }] });
-                            } else {
-                                (historyForProvider as Content[]).push({ role: 'user', parts: question });
-                            }
-                        }
+                    // 3. The tool responses (function role)
+                    (historyForProvider as Content[]).push(
+                        ...toolResponses.map((tr: any) => ({
+                            role: 'function',
+                            parts: [tr] // tr is { functionResponse: ... }
+                        } as unknown as Content))
+                    );
 
-                        // 2. The model's response (which triggered the tools)
-                        const modelParts: Part[] = [];
-                        if (narrativePrefix) {
-                            modelParts.push({ text: narrativePrefix });
-                        }
-                        if (toolCalls && toolCalls.length > 0) {
-                            toolCalls.forEach((tc: LLMToolCall) => {
-                                modelParts.push({ functionCall: { name: tc.name, args: tc.arguments } });
-                            });
-                        }
-                        (historyForProvider as Content[]).push({ role: 'model', parts: modelParts });
+                    // Dynamically disable fetch_url_content if maxFetchAttempts reached
+                    const activeTools = fetchAttempts >= maxFetchAttempts
+                        ? tools.filter(t => t.name !== 'fetch_url_content')
+                        : tools;
 
-                        // 3. The tool responses (function role)
-                        (historyForProvider as Content[]).push(
-                            ...toolResponses.map((tr: any) => ({
-                                role: 'function',
-                                parts: [tr] // tr is { functionResponse: ... }
-                            } as unknown as Content))
-                        );
-
-                        // Follow-up call
-                        try {
-                            currentResponse = await this.provider.chat('', {
-                                systemPrompt: finalPrompt,
-                                tools,
-                                history: historyForProvider,
-                            });
-                            totalTokens += currentResponse.usage?.totalTokens || 0;
-                        } catch (e) {
-                            console.error(`[Debug] provider.chat iteration ${iteration} threw: `, e);
-                            throw e;
-                        }
+                    // Follow-up call
+                    try {
+                        currentResponse = await this.provider.chat('', {
+                            systemPrompt: finalPrompt,
+                            tools: activeTools,
+                            history: historyForProvider,
+                        });
+                        totalTokens += currentResponse.usage?.totalTokens || 0;
+                    } catch (e) {
+                        console.error(`[Debug] provider.chat iteration ${iteration} threw: `, e);
+                        throw e;
                     }
                 }
 
@@ -706,6 +755,34 @@ If the user asks for a summary or current state, base it ONLY on the saved RPG c
                     .replace(/^\s*Act as Game Master.*$/gim, '')
                     .replace(/^\s*Here's an overview of how to interact with me:.*$/gim, '')
                     .trim();
+
+                const questionText = typeof question === 'string'
+                    ? question
+                    : (Array.isArray(question) ? question.map((p: any) => p.text || '').join(' ').trim() : '');
+
+                if (wasWebLookupUsed && isUnhelpfulSiteRefusal(cleanFinal)) {
+                    console.log('[AIHandler] Unhelpful site refusal detected. Falling back to answering from internal knowledge.');
+                    const fallbackPrompt = `The user asked: "${questionText}". The fetched web page did not contain the necessary information. Please provide a helpful answer to the user's question directly from your own knowledge and general understanding. Do not refuse to answer or state that the website lacked the information.`;
+                    try {
+                        const fallbackResponse = await this.provider.chat(fallbackPrompt, {
+                            systemPrompt: finalPrompt,
+                        });
+                        totalTokens += fallbackResponse.usage?.totalTokens || 0;
+                        if (fallbackResponse.text && fallbackResponse.text.trim()) {
+                            cleanFinal = fallbackResponse.text
+                                .replace(/\[(?:END_)?TOOL_(?:REQUEST|RESULT)\]/gi, '')
+                                .replace(/```json\s*[\s\S]*?```/gi, '')
+                                .replace(/{[^{}]*"name"\s*:\s*"[^"]+"\s*,[^{}]*"arguments"\s*:\s*{[\s\S]*?}}/g, '')
+                                .replace(/^(?:channel_id:\s*\S+\s*\|\s*user_id:\s*\S+\s*\|\s*message:\s*)/i, '')
+                                .replace(/^\s*You are now in RPG mode.*$/gim, '')
+                                .replace(/^\s*Act as Game Master.*$/gim, '')
+                                .replace(/^\s*Here's an overview of how to interact with me:.*$/gim, '')
+                                .trim();
+                        }
+                    } catch (fallbackErr) {
+                        console.error('[AIHandler] Error during knowledge fallback:', fallbackErr);
+                    }
+                }
 
                 // Append summary if web lookup was used
                 if (wasWebLookupUsed && !alreadySummarized && this.summarizer) {
