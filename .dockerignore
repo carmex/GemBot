@@ -1,0 +1,14 @@
+.git
+node_modules
+dist
+logs
+venv
+local-image-server/.venv
+*.db
+*.log
+build_log.txt
+error*.txt
+verify_output.txt
+tools_output.json
+gemini-config
+gh-config

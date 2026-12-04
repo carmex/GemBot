@@ -20,6 +20,7 @@ import { App } from '@slack/bolt';
 import { MemeGenerator } from '../features/meme-generator';
 import { config } from '../config';
 import { AIHandler } from '../features/ai-handler';
+import { formatImageSourceFooter } from '../features/image-generator';
 
 export const registerMemeCommands = (app: App, aiHandler?: AIHandler) => {
     // !meme list
@@ -114,10 +115,11 @@ export const registerMemeCommands = (app: App, aiHandler?: AIHandler) => {
                             filename: 'ai_meme.png',
                             channel_id: message.channel,
                             thread_ts: threadTs,
-                            initial_comment: `_AI-generated meme for "${templateSearch}":_`
+                            initial_comment: `_AI-generated meme for "${templateSearch}":_\n${formatImageSourceFooter(aiResult)}`
                         });
                     } else {
-                        await say({ text: `Failed to generate an AI fallback for "${templateSearch}". ${aiResult.filteredReason || ''}`, thread_ts: threadTs });
+                        const fallbackNote = aiResult.fallbackError ? ` (Local fallback failed: ${aiResult.fallbackError})` : '';
+                        await say({ text: `Failed to generate an AI fallback for "${templateSearch}". ${aiResult.filteredReason || ''}${fallbackNote}`, thread_ts: threadTs });
                     }
                 } else {
                     await say({ text: `Could not find meme template: "${templateSearch}"`, thread_ts: threadTs });

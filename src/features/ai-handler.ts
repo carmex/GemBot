@@ -22,7 +22,7 @@ import { GoogleAuth } from 'google-auth-library';
 import fs from 'fs';
 import path from 'path';
 import fetch from 'node-fetch';
-import { ImageGenerator } from './image-generator';
+import { ImageGenerator, GenerateImageOptions, ImageGenerationResult } from './image-generator';
 import { Summarizer } from './summarizer';
 import { registerWatchlistCommands } from '../commands/watchlist';
 import { registerFinancialCommands } from '../commands/financial';
@@ -157,8 +157,8 @@ export class AIHandler {
         this.historyBuilder = new HistoryBuilder(this.app, this.imageGenerator, this.summarizer, config);
     }
 
-    public async generateImage(prompt: string): Promise<{ imageBase64?: string; filteredReason?: string }> {
-        return this.imageGenerator!.generateImage(prompt);
+    public async generateImage(prompt: string, options?: GenerateImageOptions): Promise<ImageGenerationResult> {
+        return this.imageGenerator!.generateImage(prompt, options);
     }
 
     public async processImage(fileUrl: string, mimeType?: string): Promise<Part> {
