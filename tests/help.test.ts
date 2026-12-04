@@ -118,6 +118,7 @@ function runTests() {
         '!dictionary <word>',
         '!dp <word>',
         '!pollen <zip_code>',
+        '!emoji <name> <url>',
         '!tidbit subscribe <n>',
         '!tidbit unsubscribe',
         '!gembot on',

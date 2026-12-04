@@ -1137,6 +1137,7 @@ ${formatInventory(character.inventory)}
 • \`!dict <word>\` or \`!dictionary <word>\`: Look up definition, pronunciation, etymology, and demonym for a word.
 • \`!dp <word>\`: Look up definition, pronunciation, etymology, and demonym for a word, and generate a related image.
 • \`!pollen <zip_code>\`: Fetches 30-day pollen history and generates a chart.
+• \`!emoji <name> <url>\`: Fetches an image from the URL and adds it as a custom workspace emoji.
 • \`!tidbit subscribe <n>\`: Subscribes you to receive \`n\` tidbits daily at 8:00 AM in your local time zone (1 <= n <= 5).
 • \`!tidbit unsubscribe\`: Unsubscribes you from daily tidbits.
 • \`!gembot on\`: Enable Gembot in the current thread.
