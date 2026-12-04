@@ -82,21 +82,34 @@ class PipelineManager:
         if device.startswith("cuda"):
             kwargs["variant"] = "fp16"
 
-        pipe = StableDiffusionXLPipeline.from_pretrained(MODEL_ID, **kwargs)
-        pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-            pipe.scheduler.config,
-            use_karras_sigmas=True,
-        )
-        pipe = pipe.to(device)
-        pipe.enable_vae_slicing()
-        pipe.enable_attention_slicing()
-        logger.info(
-            "Model '%s' loaded on %s in %.2fs",
-            MODEL_ID,
-            device,
-            time.monotonic() - start,
-        )
-        return pipe
+        pipe = None
+        try:
+            pipe = StableDiffusionXLPipeline.from_pretrained(MODEL_ID, **kwargs)
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                pipe.scheduler.config,
+                use_karras_sigmas=True,
+            )
+            pipe = pipe.to(device)
+            if hasattr(pipe, "enable_vae_slicing"):
+                pipe.enable_vae_slicing()
+            elif hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_slicing"):
+                pipe.vae.enable_slicing()
+            if hasattr(pipe, "enable_attention_slicing"):
+                pipe.enable_attention_slicing()
+            logger.info(
+                "Model '%s' loaded on %s in %.2fs",
+                MODEL_ID,
+                device,
+                time.monotonic() - start,
+            )
+            return pipe
+        except Exception:
+            if pipe is not None:
+                del pipe
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise
 
     def unload_if_idle(self) -> bool:
         if IDLE_UNLOAD_SECONDS <= 0:
