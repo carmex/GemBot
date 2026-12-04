@@ -38,6 +38,7 @@ import { upsertSubscription, removeSubscription, updateLastSentDate } from '../f
 import { generateTidbitsWithBlocks } from '../features/tidbit-generator';
 import { getUserLocalDateTime } from '../features/tidbit-worker';
 import { getGisMode, setGisMode, handleGisModeCommand } from '../commands/gis';
+import { formatImageSourceFooter } from '../features/image-generator';
 
 
 export const registerCommandListeners = (app: App, aiHandler: AIHandler) => {
@@ -410,9 +411,9 @@ _Costs are estimates only and should not be used for billing purposes._`;
             return;
         }
 
-        if (!config.vertex.projectId) {
+        if (!config.vertex.projectId && !config.gemini.apiKey && !config.localImageGen.enabled) {
             await say({
-                text: 'The image generation feature is not configured. A Google Cloud Project ID is required for Vertex AI.',
+                text: 'The image generation feature is not configured. A Google Cloud Project ID, Gemini API key, or local fallback backend is required.',
                 thread_ts: message.thread_ts,
             });
             return;
@@ -424,7 +425,21 @@ _Costs are estimates only and should not be used for billing purposes._`;
                 text: `Got it. Generating an image for "_${prompt}_"...`,
                 thread_ts: message.thread_ts,
             });
-            const result = await aiHandler.generateImage(prompt);
+            const result = await aiHandler.generateImage(prompt, {
+                onFallback: async (reason) => {
+                    if (workingMessage.ts) {
+                        try {
+                            await client.chat.update({
+                                channel: message.channel,
+                                ts: workingMessage.ts,
+                                text: `Standard image backend rejected the request (*${reason}*). Shunting to local fallback model for "_${prompt}_"...`,
+                            });
+                        } catch {
+                            // Ignore status update errors
+                        }
+                    }
+                },
+            });
             if (workingMessage.ts) {
                 await client.chat.delete({
                     channel: message.channel,
@@ -434,15 +449,20 @@ _Costs are estimates only and should not be used for billing purposes._`;
             if (result.imageBase64) {
                 await client.files.uploadV2({
                     channel_id: message.channel,
-                    initial_comment: `Here's the image for <@${message.user}>, prompted by: "_${prompt}_"`,
+                    initial_comment: `Here's the image for <@${message.user}>, prompted by: "_${prompt}_"\n${formatImageSourceFooter(result)}`,
                     file: Buffer.from(result.imageBase64, 'base64'),
                     filename: 'image.png',
                     thread_ts: message.thread_ts,
                 });
-                trackImageInvocation(message.user);
+                if (result.source !== 'local-fallback') {
+                    trackImageInvocation(message.user);
+                }
             } else if (result.filteredReason) {
+                const text = result.fallbackError
+                    ? `Sorry, I can't generate that image. Standard backend blocked it: *${result.filteredReason}*\n_(Local fallback also failed: ${result.fallbackError})_`
+                    : `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`;
                 await say({
-                    text: `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`,
+                    text,
                     thread_ts: message.thread_ts,
                 });
             } else {
@@ -797,10 +817,10 @@ ${formatInventory(character.inventory)}
                 thread_ts: threadTs,
             });
 
-            if (!config.vertex.projectId) {
+            if (!config.vertex.projectId && !config.gemini.apiKey && !config.localImageGen.enabled) {
                 await client.chat.postMessage({
                     channel: message.channel,
-                    text: 'The image generation feature is not configured. A Google Cloud Project ID is required for Vertex AI.',
+                    text: 'The image generation feature is not configured. A Google Cloud Project ID, Gemini API key, or local fallback backend is required.',
                     thread_ts: threadTs,
                 });
                 return;
@@ -816,7 +836,21 @@ ${formatInventory(character.inventory)}
 
             try {
                 const imagePrompt = await generateUrbanImagePrompt(searchTerm, definitions);
-                const result = await aiHandler.generateImage(imagePrompt);
+                const result = await aiHandler.generateImage(imagePrompt, {
+                    onFallback: async (reason) => {
+                        if (workingMessage.ts) {
+                            try {
+                                await client.chat.update({
+                                    channel: message.channel,
+                                    ts: workingMessage.ts,
+                                    text: `Standard image backend rejected the request (*${reason}*). Shunting to local fallback model for *${displayWord}*...`,
+                                });
+                            } catch {
+                                // Ignore status update errors
+                            }
+                        }
+                    },
+                });
                 if (workingMessage.ts) {
                     await client.chat.delete({
                         channel: message.channel,
@@ -826,16 +860,21 @@ ${formatInventory(character.inventory)}
                 if (result.imageBase64) {
                     await client.files.uploadV2({
                         channel_id: message.channel,
-                        initial_comment: `Here is an image related to *${displayWord}*:`,
+                        initial_comment: `Here is an image related to *${displayWord}*:\n${formatImageSourceFooter(result)}`,
                         file: Buffer.from(result.imageBase64, 'base64'),
                         filename: `${displayWord}.png`,
                         thread_ts: threadTs,
                     });
-                    trackImageInvocation(message.user);
+                    if (result.source !== 'local-fallback') {
+                        trackImageInvocation(message.user);
+                    }
                 } else if (result.filteredReason) {
+                    const text = result.fallbackError
+                        ? `Sorry, I can't generate that image. Standard backend blocked it: *${result.filteredReason}*\n_(Local fallback also failed: ${result.fallbackError})_`
+                        : `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`;
                     await client.chat.postMessage({
                         channel: message.channel,
-                        text: `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`,
+                        text,
                         thread_ts: threadTs,
                     });
                 } else {
@@ -935,10 +974,10 @@ ${formatInventory(character.inventory)}
                 thread_ts: threadTs,
             });
 
-            if (!config.vertex.projectId) {
+            if (!config.vertex.projectId && !config.gemini.apiKey && !config.localImageGen.enabled) {
                 await client.chat.postMessage({
                     channel: message.channel,
-                    text: 'The image generation feature is not configured. A Google Cloud Project ID is required for Vertex AI.',
+                    text: 'The image generation feature is not configured. A Google Cloud Project ID, Gemini API key, or local fallback backend is required.',
                     thread_ts: threadTs,
                 });
                 return;
@@ -952,7 +991,21 @@ ${formatInventory(character.inventory)}
 
             try {
                 const imagePrompt = await generateDictionaryImagePrompt(entry);
-                const result = await aiHandler.generateImage(imagePrompt);
+                const result = await aiHandler.generateImage(imagePrompt, {
+                    onFallback: async (reason) => {
+                        if (workingMessage.ts) {
+                            try {
+                                await client.chat.update({
+                                    channel: message.channel,
+                                    ts: workingMessage.ts,
+                                    text: `Standard image backend rejected the request (*${reason}*). Shunting to local fallback model for *${entry.word}*...`,
+                                });
+                            } catch {
+                                // Ignore status update errors
+                            }
+                        }
+                    },
+                });
                 if (workingMessage.ts) {
                     await client.chat.delete({
                         channel: message.channel,
@@ -962,16 +1015,21 @@ ${formatInventory(character.inventory)}
                 if (result.imageBase64) {
                     await client.files.uploadV2({
                         channel_id: message.channel,
-                        initial_comment: `Here is an image related to *${entry.word}*:`,
+                        initial_comment: `Here is an image related to *${entry.word}*:\n${formatImageSourceFooter(result)}`,
                         file: Buffer.from(result.imageBase64, 'base64'),
                         filename: `${entry.word}.png`,
                         thread_ts: threadTs,
                     });
-                    trackImageInvocation(message.user);
+                    if (result.source !== 'local-fallback') {
+                        trackImageInvocation(message.user);
+                    }
                 } else if (result.filteredReason) {
+                    const text = result.fallbackError
+                        ? `Sorry, I can't generate that image. Standard backend blocked it: *${result.filteredReason}*\n_(Local fallback also failed: ${result.fallbackError})_`
+                        : `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`;
                     await client.chat.postMessage({
                         channel: message.channel,
-                        text: `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`,
+                        text,
                         thread_ts: threadTs,
                     });
                 } else {

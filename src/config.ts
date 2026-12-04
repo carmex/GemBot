@@ -62,6 +62,12 @@ export interface Config {
         username?: string;
         password?: string;
     };
+    localImageGen: {
+        enabled: boolean;
+        url: string;
+        socketPath: string;
+        timeoutMs: number;
+    };
     vertex: {
         projectId: string;
         location: string;
@@ -202,6 +208,15 @@ export const config: Config = {
     imgflip: {
         username: process.env.IMGFLIP_USERNAME,
         password: process.env.IMGFLIP_PASSWORD,
+    },
+    localImageGen: {
+        enabled:
+            process.env.LOCAL_IMAGE_GEN_ENABLED !== undefined
+                ? process.env.LOCAL_IMAGE_GEN_ENABLED === 'true'
+                : Boolean(process.env.LOCAL_IMAGE_GEN_URL || process.env.LOCAL_IMAGE_GEN_SOCKET),
+        url: process.env.LOCAL_IMAGE_GEN_URL || '',
+        socketPath: process.env.LOCAL_IMAGE_GEN_SOCKET || '',
+        timeoutMs: parseInt(process.env.LOCAL_IMAGE_GEN_TIMEOUT_MS || '180000', 10),
     },
 };
 
