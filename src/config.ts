@@ -216,7 +216,7 @@ export const config: Config = {
                 : Boolean(process.env.LOCAL_IMAGE_GEN_URL || process.env.LOCAL_IMAGE_GEN_SOCKET),
         url: process.env.LOCAL_IMAGE_GEN_URL || '',
         socketPath: process.env.LOCAL_IMAGE_GEN_SOCKET || '',
-        timeoutMs: parseInt(process.env.LOCAL_IMAGE_GEN_TIMEOUT_MS || '180000', 10),
+        timeoutMs: parseInt(process.env.LOCAL_IMAGE_GEN_TIMEOUT_MS || '300000', 10),
     },
 };
 

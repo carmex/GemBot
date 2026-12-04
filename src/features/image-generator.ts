@@ -271,7 +271,7 @@ export class ImageGenerator {
     }
 
     private async generateImageLocal(prompt: string): Promise<{ imageBase64: string; model: string }> {
-        const timeoutMs = this.localConfig.timeoutMs ?? 180000;
+        const timeoutMs = this.localConfig.timeoutMs ?? 300000;
         const payload = JSON.stringify({ prompt });
 
         const socketPath = this.localConfig.socketPath?.trim();

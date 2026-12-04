@@ -14,9 +14,16 @@ from typing import Optional
 
 import torch
 import uvicorn
-from diffusers import DPMSolverMultistepScheduler, StableDiffusionXLPipeline
+from diffusers import (
+    BitsAndBytesConfig as DiffusersBitsAndBytesConfig,
+    ChromaPipeline,
+    DPMSolverMultistepScheduler,
+    PipelineQuantizationConfig,
+    StableDiffusionXLPipeline,
+)
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from transformers import BitsAndBytesConfig as TransformersBitsAndBytesConfig
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,20 +31,35 @@ logging.basicConfig(
 )
 logger = logging.getLogger("gembot-local-image")
 
-MODEL_ID = os.environ.get("LOCAL_IMAGE_MODEL", "SG161222/RealVisXL_V5.0")
+MODEL_ID = os.environ.get("LOCAL_IMAGE_MODEL", "lodestones/Chroma1-HD")
+IS_CHROMA = (
+    "chroma" in MODEL_ID.lower()
+    or os.environ.get("LOCAL_IMAGE_PIPELINE", "").lower() == "chroma"
+)
+IS_CHROMA_FLASH = IS_CHROMA and "flash" in MODEL_ID.lower()
+QUANT_MODE = os.environ.get("LOCAL_IMAGE_QUANT", "4bit").lower()
 HOST = os.environ.get("LOCAL_IMAGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("LOCAL_IMAGE_PORT", "7860"))
 SOCKET_PATH = os.environ.get(
     "LOCAL_IMAGE_SOCKET",
     "/home/carmex/.local/share/gembot-local-image/run/server.sock",
 )
-DEFAULT_STEPS = int(os.environ.get("LOCAL_IMAGE_STEPS", "30"))
-DEFAULT_GUIDANCE_SCALE = float(os.environ.get("LOCAL_IMAGE_GUIDANCE_SCALE", "6.0"))
-DEFAULT_WIDTH = int(os.environ.get("LOCAL_IMAGE_WIDTH", "1024"))
-DEFAULT_HEIGHT = int(os.environ.get("LOCAL_IMAGE_HEIGHT", "1024"))
+_default_steps = "12" if IS_CHROMA_FLASH else ("22" if IS_CHROMA else "30")
+_default_cfg = "1.0" if IS_CHROMA_FLASH else ("3.5" if IS_CHROMA else "6.0")
+_default_dim = "1024" if (IS_CHROMA_FLASH or not IS_CHROMA) else "832"
+DEFAULT_STEPS = int(os.environ.get("LOCAL_IMAGE_STEPS", _default_steps))
+DEFAULT_GUIDANCE_SCALE = float(
+    os.environ.get("LOCAL_IMAGE_GUIDANCE_SCALE", _default_cfg)
+)
+DEFAULT_WIDTH = int(os.environ.get("LOCAL_IMAGE_WIDTH", _default_dim))
+DEFAULT_HEIGHT = int(os.environ.get("LOCAL_IMAGE_HEIGHT", _default_dim))
 DEFAULT_NEGATIVE_PROMPT = os.environ.get(
     "LOCAL_IMAGE_NEGATIVE_PROMPT",
-    "bad hands, bad anatomy, ugly, deformed, face asymmetry, eyes asymmetry, deformed eyes, deformed mouth",
+    (
+        "low quality, ugly, unfinished, out of focus, deformed, disfigured, blurry, smudged, extra limbs, bad anatomy, plastic skin"
+        if IS_CHROMA
+        else "bad hands, bad anatomy, ugly, deformed, face asymmetry, eyes asymmetry, deformed eyes, deformed mouth"
+    ),
 )
 IDLE_UNLOAD_SECONDS = int(os.environ.get("LOCAL_IMAGE_IDLE_UNLOAD_SECONDS", "600"))
 ALLOW_CPU = os.environ.get("LOCAL_IMAGE_ALLOW_CPU", "false").lower() == "true"
@@ -58,7 +80,7 @@ def check_cuda_status() -> tuple[bool, Optional[str], Optional[str]]:
 class PipelineManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._pipe: Optional[StableDiffusionXLPipeline] = None
+        self._pipe: Optional[object] = None
         self._last_used: float = 0.0
         self._busy = False
         self._device: Optional[str] = None
@@ -71,31 +93,90 @@ class PipelineManager:
     def is_busy(self) -> bool:
         return self._busy
 
-    def _load_pipeline(self, device: str) -> StableDiffusionXLPipeline:
-        logger.info("Loading local image model '%s' on %s...", MODEL_ID, device)
-        start = time.monotonic()
-        dtype = torch.float16 if device.startswith("cuda") else torch.float32
-        kwargs = {
-            "torch_dtype": dtype,
-            "use_safetensors": True,
-        }
-        if device.startswith("cuda"):
-            kwargs["variant"] = "fp16"
+    def _build_chroma_quant_config(self) -> Optional[PipelineQuantizationConfig]:
+        if QUANT_MODE == "4bit":
+            return PipelineQuantizationConfig(
+                quant_mapping={
+                    "transformer": DiffusersBitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                    ),
+                    "text_encoder": TransformersBitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_quant_type="nf4",
+                        bnb_4bit_use_double_quant=True,
+                        bnb_4bit_compute_dtype=torch.bfloat16,
+                    ),
+                }
+            )
+        if QUANT_MODE == "8bit":
+            return PipelineQuantizationConfig(
+                quant_mapping={
+                    "transformer": DiffusersBitsAndBytesConfig(load_in_8bit=True),
+                    "text_encoder": TransformersBitsAndBytesConfig(load_in_8bit=True),
+                }
+            )
+        return None
 
+    def _load_pipeline(self, device: str):
+        logger.info(
+            "Loading local image model '%s' on %s (chroma=%s, quant=%s)...",
+            MODEL_ID,
+            device,
+            IS_CHROMA,
+            QUANT_MODE,
+        )
+        start = time.monotonic()
         pipe = None
         try:
-            pipe = StableDiffusionXLPipeline.from_pretrained(MODEL_ID, **kwargs)
-            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-                pipe.scheduler.config,
-                use_karras_sigmas=True,
-            )
-            pipe = pipe.to(device)
-            if hasattr(pipe, "enable_vae_slicing"):
-                pipe.enable_vae_slicing()
-            elif hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_slicing"):
-                pipe.vae.enable_slicing()
-            if hasattr(pipe, "enable_attention_slicing"):
-                pipe.enable_attention_slicing()
+            if IS_CHROMA:
+                dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+                load_kwargs = {"torch_dtype": dtype}
+                if device.startswith("cuda"):
+                    quant_config = self._build_chroma_quant_config()
+                    if quant_config is not None:
+                        load_kwargs["quantization_config"] = quant_config
+                pipe = ChromaPipeline.from_pretrained(MODEL_ID, **load_kwargs)
+                if device.startswith("cuda"):
+                    pipe.enable_model_cpu_offload()
+                else:
+                    pipe = pipe.to(device)
+                if hasattr(pipe, "vae"):
+                    if hasattr(pipe.vae, "enable_slicing"):
+                        pipe.vae.enable_slicing()
+                    if hasattr(pipe.vae, "enable_tiling"):
+                        pipe.vae.enable_tiling()
+            else:
+                dtype = torch.float16 if device.startswith("cuda") else torch.float32
+                kwargs = {
+                    "torch_dtype": dtype,
+                    "use_safetensors": True,
+                }
+                if device.startswith("cuda"):
+                    try:
+                        pipe = StableDiffusionXLPipeline.from_pretrained(
+                            MODEL_ID, variant="fp16", **kwargs
+                        )
+                    except (OSError, ValueError):
+                        pipe = StableDiffusionXLPipeline.from_pretrained(
+                            MODEL_ID, **kwargs
+                        )
+                else:
+                    pipe = StableDiffusionXLPipeline.from_pretrained(MODEL_ID, **kwargs)
+                pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                    pipe.scheduler.config,
+                    use_karras_sigmas=True,
+                )
+                pipe = pipe.to(device)
+                if hasattr(pipe, "enable_vae_slicing"):
+                    pipe.enable_vae_slicing()
+                elif hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_slicing"):
+                    pipe.vae.enable_slicing()
+                if hasattr(pipe, "enable_attention_slicing"):
+                    pipe.enable_attention_slicing()
+
             logger.info(
                 "Model '%s' loaded on %s in %.2fs",
                 MODEL_ID,
@@ -178,7 +259,8 @@ class PipelineManager:
                 effective_seed = (
                     seed if seed is not None else int.from_bytes(os.urandom(4), "big")
                 )
-                generator = torch.Generator(device=target_device).manual_seed(
+                gen_device = "cpu" if IS_CHROMA else target_device
+                generator = torch.Generator(device=gen_device).manual_seed(
                     effective_seed
                 )
                 effective_negative = (
@@ -188,15 +270,18 @@ class PipelineManager:
                 )
 
                 start = time.monotonic()
-                result = self._pipe(
-                    prompt=prompt,
-                    negative_prompt=effective_negative,
-                    num_inference_steps=steps,
-                    guidance_scale=guidance_scale,
-                    width=width,
-                    height=height,
-                    generator=generator,
-                )
+                pipe_kwargs = {
+                    "prompt": prompt,
+                    "negative_prompt": effective_negative,
+                    "num_inference_steps": steps,
+                    "guidance_scale": guidance_scale,
+                    "width": width,
+                    "height": height,
+                    "generator": generator,
+                }
+                if IS_CHROMA:
+                    pipe_kwargs["num_images_per_prompt"] = 1
+                result = self._pipe(**pipe_kwargs)
                 image = result.images[0]
                 buf = io.BytesIO()
                 image.save(buf, format="PNG")
