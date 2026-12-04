@@ -32,6 +32,10 @@ export interface Config {
         appToken: string;
         morningGreetingChannelId: string;
         tidbitChannelId: string;
+        emojiUserToken?: string;
+        emojiCookie?: string;
+        workspaceUrl?: string;
+        adminToken?: string;
     };
     server: {
         port: number;
@@ -149,6 +153,10 @@ export const config: Config = {
         appToken: process.env.SLACK_APP_TOKEN || '',
         morningGreetingChannelId: process.env.SLACK_MORNING_GREETING_CHANNEL_ID || '',
         tidbitChannelId: process.env.SLACK_TIDBIT_CHANNEL_ID || 'C0BT3T88PME',
+        emojiUserToken: process.env.SLACK_EMOJI_USER_TOKEN || undefined,
+        emojiCookie: process.env.SLACK_EMOJI_COOKIE || undefined,
+        workspaceUrl: process.env.SLACK_WORKSPACE_URL || undefined,
+        adminToken: process.env.SLACK_ADMIN_TOKEN || undefined,
     },
     server: {
         port: parseInt(process.env.PORT || '3000', 10),

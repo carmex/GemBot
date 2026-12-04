@@ -30,6 +30,7 @@ import { registerMemeCommands } from '../commands/meme';
 import { registerGisCommands } from '../commands/gis';
 import { rateImageNsfw, NsfwRatingResult } from './nsfw-rater';
 import { registerPollenCommands } from '../commands/pollen';
+import { registerEmojiCommands } from '../commands/emoji';
 import { Readability } from '@mozilla/readability';
 import { JSDOM } from 'jsdom';
 import { getJson as getSerpJson } from 'serpapi';
@@ -191,6 +192,7 @@ export class AIHandler {
         registerMemeCommands(this.app, this);
         registerGisCommands(this.app, this);
         registerPollenCommands(this.app);
+        registerEmojiCommands(this.app);
         registerEventListeners(this.app, this);
         registerCommandListeners(this.app, this);
     }

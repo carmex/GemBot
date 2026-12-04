@@ -106,6 +106,7 @@ GemBot provides a suite of tools to keep you connected to the financial markets 
         -   `groups:history`
         -   `im:history`
         -   `mpim:history`
+        -   `reactions:write`
         -   `users:read`
     -   Go to **Basic Information**, scroll down to "App-Level Tokens", and generate a new token with the `connections:write` scope.
     -   Install the app to your workspace.
@@ -156,6 +157,32 @@ GemBot provides a suite of tools to keep you connected to the financial markets 
 
 The bot's personality and system instructions can be customized by editing `src/prompts/gemini-system-prompt.txt`.
 
+### Custom Emoji Setup (`!emoji`)
+
+Standard Slack Bot Tokens (`xoxb-...`) cannot create custom workspace emojis (Slack only exposes the official `admin.emoji.add` API on Enterprise Grid). On Free, Pro, and Business+ workspaces, `!emoji <name> <url>` uses a logged-in Slack Web session (`SLACK_EMOJI_USER_TOKEN` + `SLACK_EMOJI_COOKIE`).
+
+**One-time setup (~60 seconds):**
+
+1. Open your Slack workspace in a **normal (non-incognito)** browser tab at `https://app.slack.com`, signed into an account with permission to add custom emojis. *(Avoid clicking "Sign out" on that browser session later, as signing out invalidates the session token.)*
+2. Open Browser DevTools (`F12`, or `Cmd+Option+I` on Mac / `Ctrl+Shift+I` on Windows/Linux).
+3. **Get `SLACK_EMOJI_USER_TOKEN` (`xoxc-...`):**
+   - Open the **Console** tab, paste the following one-liner, and press Enter:
+     ```javascript
+     Object.values(JSON.parse(localStorage.localConfig_v2).teams).map(t => ({ name: t.name, token: t.token }))
+     ```
+   - Copy the `xoxc-...` token next to your workspace name.
+4. **Get `SLACK_EMOJI_COOKIE` (`xoxd-...`):**
+   - Open the **Application** tab (Chrome/Edge) or **Storage** tab (Firefox) → expand **Cookies** → click `https://app.slack.com`.
+   - Find the cookie named **`d`** and copy its value (starts with `xoxd-...`). *(URL-encoded, URL-decoded, or prefixed with `d=` are all accepted and normalized automatically.)*
+5. Add both lines to `.env` and restart the bot (`docker compose up -d` or `pm2 restart slack-ai-bot`):
+   ```dotenv
+   SLACK_EMOJI_USER_TOKEN=xoxc-...
+   SLACK_EMOJI_COOKIE=xoxd-...
+   ```
+   *(The workspace URL is auto-detected via `auth.test`; optionally set `SLACK_WORKSPACE_URL` to override it. On Enterprise Grid, you may instead configure `SLACK_ADMIN_TOKEN` with `admin.teams:write`.)*
+
+If the browser session ever expires, `!emoji` will reply in-thread with an `invalid_auth` message — simply repeat the steps above to refresh the token and cookie.
+
 ### External API
 
 The bot includes an optional, secure HTTPS API for sending messages to Slack channels or users programmatically.
@@ -205,6 +232,7 @@ The bot will connect to Slack and be ready for commands.
 
 -   `@<BotName> <prompt>`: Mention the bot in a channel to start a new threaded conversation, or in an existing thread to have it join with context.
 -   `!image <prompt>`: Generates an image based on your text prompt using Imagen 4.
+-   `!emoji <name> <url>`: Fetches an image from the URL and adds it as a custom workspace emoji.
 -   `!gembot on`: Enable Gembot in the current thread.
 -   `!gembot off`: Disable Gembot in the current thread.
 -   `!gembot help`: Shows a list of all available commands in a thread.
