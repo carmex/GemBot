@@ -41,6 +41,17 @@ import { getGisMode, setGisMode, handleGisModeCommand } from '../commands/gis';
 import { formatImageSourceFooter } from '../features/image-generator';
 
 
+/**
+ * Resolves the target thread timestamp for an !image response.
+ * When fallback was triggered, threads under the sender's message unless already in a thread.
+ */
+export function resolveImageResponseThreadTs(
+    message: { ts: string; thread_ts?: string },
+    wentToFallback: boolean
+): string | undefined {
+    return wentToFallback ? (message.thread_ts || message.ts) : message.thread_ts;
+}
+
 export const registerCommandListeners = (app: App, aiHandler: AIHandler) => {
     app.message(/^!fetch_url\s+(.+)/i, async ({message, context, say}) => {
         if (!('user' in message) || !message.user) {
@@ -420,18 +431,22 @@ _Costs are estimates only and should not be used for billing purposes._`;
         }
 
         const prompt = context.matches[1];
+        let usedFallback = false;
+        let workingMessageTs: string | undefined;
         try {
             const workingMessage = await say({
                 text: `Got it. Generating an image for "_${prompt}_"...`,
                 thread_ts: message.thread_ts,
             });
+            workingMessageTs = workingMessage.ts;
             const result = await aiHandler.generateImage(prompt, {
                 onFallback: async (reason) => {
-                    if (workingMessage.ts) {
+                    usedFallback = true;
+                    if (workingMessageTs) {
                         try {
                             await client.chat.update({
                                 channel: message.channel,
-                                ts: workingMessage.ts,
+                                ts: workingMessageTs,
                                 text: `Standard image backend rejected the request (*${reason}*). Shunting to local fallback model for "_${prompt}_"...`,
                             });
                         } catch {
@@ -440,19 +455,30 @@ _Costs are estimates only and should not be used for billing purposes._`;
                     }
                 },
             });
-            if (workingMessage.ts) {
-                await client.chat.delete({
-                    channel: message.channel,
-                    ts: workingMessage.ts,
-                });
+            if (workingMessageTs) {
+                const tsToDelete = workingMessageTs;
+                workingMessageTs = undefined;
+                try {
+                    await client.chat.delete({
+                        channel: message.channel,
+                        ts: tsToDelete,
+                    });
+                } catch {
+                    // Ignore deletion errors
+                }
             }
+            const wentToFallback =
+                usedFallback ||
+                result.source === 'local-fallback' ||
+                Boolean(result.fallbackError);
+            const responseThreadTs = resolveImageResponseThreadTs(message, wentToFallback);
             if (result.imageBase64) {
                 await client.files.uploadV2({
                     channel_id: message.channel,
                     initial_comment: `Here's the image for <@${message.user}>, prompted by: "_${prompt}_"\n${formatImageSourceFooter(result)}`,
                     file: Buffer.from(result.imageBase64, 'base64'),
                     filename: 'image.png',
-                    thread_ts: message.thread_ts,
+                    thread_ts: responseThreadTs,
                 });
                 if (result.source !== 'local-fallback') {
                     trackImageInvocation(message.user);
@@ -463,18 +489,33 @@ _Costs are estimates only and should not be used for billing purposes._`;
                     : `Sorry, I can't generate that image. It was blocked for the following reason: *${result.filteredReason}*`;
                 await say({
                     text,
-                    thread_ts: message.thread_ts,
+                    thread_ts: responseThreadTs,
                 });
             } else {
                 await say({
                     text: `Sorry, I couldn't generate an image for an unknown reason.`,
-                    thread_ts: message.thread_ts,
+                    thread_ts: responseThreadTs,
                 });
             }
         } catch (error) {
             console.error('Error generating image:', error);
+            if (workingMessageTs) {
+                const tsToDelete = workingMessageTs;
+                workingMessageTs = undefined;
+                try {
+                    await client.chat.delete({
+                        channel: message.channel,
+                        ts: tsToDelete,
+                    });
+                } catch {
+                    // Ignore deletion errors
+                }
+            }
             const errorMessage = (error as any)?.apiError?.message || (error as Error).message;
-            await say(`An error occurred while generating the image: ${errorMessage}`);
+            await say({
+                text: `An error occurred while generating the image: ${errorMessage}`,
+                thread_ts: resolveImageResponseThreadTs(message, usedFallback),
+            });
         }
     });
 
