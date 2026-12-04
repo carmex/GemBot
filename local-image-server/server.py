@@ -31,7 +31,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("gembot-local-image")
 
-MODEL_ID = os.environ.get("LOCAL_IMAGE_MODEL", "lodestones/Chroma1-HD")
+MODEL_ID = os.environ.get("LOCAL_IMAGE_MODEL", "John6666/big-lust-v16-sdxl")
 IS_CHROMA = (
     "chroma" in MODEL_ID.lower()
     or os.environ.get("LOCAL_IMAGE_PIPELINE", "").lower() == "chroma"
@@ -45,7 +45,7 @@ SOCKET_PATH = os.environ.get(
     "/home/carmex/.local/share/gembot-local-image/run/server.sock",
 )
 _default_steps = "12" if IS_CHROMA_FLASH else ("22" if IS_CHROMA else "30")
-_default_cfg = "1.0" if IS_CHROMA_FLASH else ("3.5" if IS_CHROMA else "6.0")
+_default_cfg = "1.0" if IS_CHROMA_FLASH else ("3.5" if IS_CHROMA else "6.5")
 _default_dim = "1024" if (IS_CHROMA_FLASH or not IS_CHROMA) else "832"
 DEFAULT_STEPS = int(os.environ.get("LOCAL_IMAGE_STEPS", _default_steps))
 DEFAULT_GUIDANCE_SCALE = float(
@@ -58,7 +58,7 @@ DEFAULT_NEGATIVE_PROMPT = os.environ.get(
     (
         "low quality, ugly, unfinished, out of focus, deformed, disfigured, blurry, smudged, extra limbs, bad anatomy, plastic skin"
         if IS_CHROMA
-        else "bad hands, bad anatomy, ugly, deformed, face asymmetry, eyes asymmetry, deformed eyes, deformed mouth"
+        else "painting, illustration, drawing, cartoon, anime, 3D render, lowres, bad anatomy, bad hands, extra limbs, malformed hands, deformed eyes, blurry, worst quality, low quality, watermark, text"
     ),
 )
 IDLE_UNLOAD_SECONDS = int(os.environ.get("LOCAL_IMAGE_IDLE_UNLOAD_SECONDS", "600"))
