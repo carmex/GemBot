@@ -54,6 +54,7 @@ import { LLMMessage, LLMTool, LLMToolCall } from './llm/providers/types';
 import { registerEventListeners } from '../listeners/events';
 import { registerCommandListeners } from '../listeners/commands';
 import { McpClientManager } from './mcp/client-manager';
+import { ThreadCommentTracker } from './thread-comment-tracker';
 
 export interface AIResponse {
     text: string;
@@ -77,6 +78,7 @@ export class AIHandler {
     public app: App;
     public auth: GoogleAuth;
     public disabledThreads: Set<string> = new Set();
+    public threadCommentTracker: ThreadCommentTracker = new ThreadCommentTracker();
     public enabledChannels: Set<string> = new Set();
     public rpgEnabledChannels: Map<string, string> = new Map();
     public geminiSystemPrompt: string;

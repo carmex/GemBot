@@ -96,6 +96,22 @@ export function getThreadHistory(thread_ts: string): object | null {
   }
 }
 
+/**
+ * Lightweight check for whether GemBot has saved conversation history for a thread.
+ * @param thread_ts The unique timestamp of the thread.
+ * @returns True if the thread exists in the threads table, false otherwise.
+ */
+export function hasThreadHistory(thread_ts: string): boolean {
+  try {
+    const stmt = db.prepare('SELECT 1 FROM threads WHERE thread_ts = ? LIMIT 1');
+    const row = stmt.get(thread_ts);
+    return Boolean(row);
+  } catch (error) {
+    console.error(`[ThreadDB] Error checking thread history existence for ${thread_ts}:`, error);
+    return false;
+  }
+}
+
 let botSettingsTableInitialized = false;
 function ensureBotSettingsTable(): void {
   if (botSettingsTableInitialized) return;

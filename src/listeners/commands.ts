@@ -39,6 +39,7 @@ import { generateTidbitsWithBlocks } from '../features/tidbit-generator';
 import { getUserLocalDateTime } from '../features/tidbit-worker';
 import { getGisMode, setGisMode, handleGisModeCommand } from '../commands/gis';
 import { formatImageSourceFooter } from '../features/image-generator';
+import { disableGembotInThread, enableGembotInThread } from '../features/thread-comment-tracker';
 
 
 /**
@@ -618,10 +619,7 @@ _Costs are estimates only and should not be used for billing purposes._`;
             await say({text: 'This command only works in threads.'});
             return;
         }
-        const threadKey = `${message.channel}-${message.thread_ts}`;
-        aiHandler.disabledThreads.delete(threadKey);
-        aiHandler.saveDisabledThreads();
-        await say({text: '🤖 Gembot is now enabled in this thread!', thread_ts: message.thread_ts});
+        await enableGembotInThread(aiHandler, message.channel, message.thread_ts, say);
     });
 
     app.message(/^!gembot off$/i, async ({message, say}) => {
@@ -629,13 +627,7 @@ _Costs are estimates only and should not be used for billing purposes._`;
             await say({text: 'This command only works in threads.'});
             return;
         }
-        const threadKey = `${message.channel}-${message.thread_ts}`;
-        aiHandler.disabledThreads.add(threadKey);
-        aiHandler.saveDisabledThreads();
-        await say({
-            text: '🤐 Gembot is now disabled in this thread. Use `!gembot on` to re-enable, or `@mention` me for responses.',
-            thread_ts: message.thread_ts
-        });
+        await disableGembotInThread(aiHandler, message.channel, message.thread_ts, say);
     });
 
     app.message(/^!gembot channel on$/i, async ({message, say}) => {

@@ -20,11 +20,17 @@ import { App } from '@slack/bolt';
 import { AIHandler } from '../features/ai-handler';
 import { config } from '../config';
 import { providerHealth } from '../features/llm/provider-factory';
-import { getThreadHistory, saveThreadHistory } from '../features/thread-db';
+import { getThreadHistory, hasThreadHistory, saveThreadHistory } from '../features/thread-db';
 import { Content, Part } from '@google/generative-ai';
 import { buildUserPrompt, isCommentedMessage, extractUrls, isImageUrl } from '../features/utils';
 import { FeatureRequestHandler } from '../features/feature-request';
 import { userManager } from '../features/user-manager';
+import {
+    AUTO_DISABLE_COMMENT_REASON,
+    ThreadCommentTracker,
+    disableGembotInThread,
+    getThreadKey,
+} from '../features/thread-comment-tracker';
 
 const processedEvents = new Set<string>();
 
@@ -63,6 +69,61 @@ async function collectImageParts(text: string | undefined, files: any[] | undefi
 
 export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
     const featureRequest = new FeatureRequestHandler(app);
+    const commentTracker = aiHandler.threadCommentTracker ?? new ThreadCommentTracker();
+
+    const resetCommentStreakIfThread = (
+        channel: string,
+        threadTs: string | undefined,
+        userId: string | undefined,
+        botUserId: string | undefined,
+        isBotMessage: boolean
+    ): void => {
+        if (!threadTs || !userId || isBotMessage || (botUserId && userId === botUserId)) {
+            return;
+        }
+        commentTracker.reset(getThreadKey(channel, threadTs));
+    };
+
+    const handleCommentedThreadMessage = async (
+        channel: string,
+        threadTs: string | undefined,
+        userId: string | undefined,
+        botUserId: string | undefined,
+        isBotMessage: boolean,
+        say: any
+    ): Promise<void> => {
+        if (!threadTs || !userId || isBotMessage) {
+            return;
+        }
+        if (botUserId && userId === botUserId) {
+            return;
+        }
+        if (featureRequest.isFeatureRequestThread(threadTs)) {
+            return;
+        }
+        if (aiHandler.rpgEnabledChannels?.get(channel) === 'gm') {
+            return;
+        }
+
+        const threadKey = getThreadKey(channel, threadTs);
+        if (aiHandler.disabledThreads.has(threadKey)) {
+            return;
+        }
+        if (!hasThreadHistory(threadTs)) {
+            return;
+        }
+
+        const result = commentTracker.recordComment(threadKey, userId);
+        if (result.shouldAutoDisable) {
+            console.log(
+                `[AutoDisable] Disabling Gembot in thread ${threadKey} after ${result.count} consecutive commented messages from ${result.distinctUserCount} users.`
+            );
+            commentTracker.reset(threadKey);
+            await disableGembotInThread(aiHandler, channel, threadTs, say, {
+                reason: AUTO_DISABLE_COMMENT_REASON,
+            });
+        }
+    };
 
     app.event('app_mention', async ({ event, context, client, say }) => {
         if (processedEvents.has(event.ts)) {
@@ -70,19 +131,23 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
         }
         processedEvents.add(event.ts);
 
+        if (!context.botUserId || !event.user) {
+            return;
+        }
+
+        const isBotMessage = Boolean((event as any).bot_id);
+        if (isCommentedMessage(event.text)) {
+            await handleCommentedThreadMessage(event.channel, event.thread_ts, event.user, context.botUserId, isBotMessage, say);
+            return;
+        }
+        resetCommentStreakIfThread(event.channel, event.thread_ts, event.user, context.botUserId, isBotMessage);
+
         const health = providerHealth();
         if (!health.ok) {
             await say({ text: `AI features are not available: ${health.reason}` });
             return;
         }
         const prompt = event.text.replace(/<@[^>]+>\s*/, '').trim();
-        if (!context.botUserId || !event.user) {
-            return;
-        }
-
-        if (isCommentedMessage(event.text)) {
-            return;
-        }
 
         // Check for feature request trigger
         if (prompt.toLowerCase().startsWith('feature request')) {
@@ -195,9 +260,16 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
     });
 
     app.message(
-        async ({ message, next }) => {
+        async ({ message, context, next }) => {
             // This middleware ensures we only process regular messages from users that are not commands.
-            if (message.subtype === undefined && 'text' in message && message.text && !message.text.startsWith('!')) {
+            if (message.subtype === undefined && 'text' in message && message.text) {
+                if (message.text.startsWith('!')) {
+                    const threadTs = 'thread_ts' in message ? (message as any).thread_ts : undefined;
+                    const userId = 'user' in message && typeof message.user === 'string' ? message.user : undefined;
+                    const isBotMessage = 'bot_id' in message && Boolean((message as any).bot_id);
+                    resetCommentStreakIfThread(message.channel, threadTs, userId, context?.botUserId, isBotMessage);
+                    return;
+                }
                 await next();
             }
         },
@@ -216,9 +288,16 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
 
             processedEvents.add(message.ts);
 
+            const threadTs = 'thread_ts' in message ? (message as any).thread_ts : undefined;
+            const userId = 'user' in message && typeof message.user === 'string' ? message.user : undefined;
+            const isBotMessage = 'bot_id' in message && Boolean((message as any).bot_id);
+
             if ('text' in message && message.text) {
                 if (isCommentedMessage(message.text)) {
+                    await handleCommentedThreadMessage(message.channel, threadTs, userId, context.botUserId, isBotMessage, say);
                     return;
+                } else {
+                    resetCommentStreakIfThread(message.channel, threadTs, userId, context.botUserId, isBotMessage);
                 }
             }
 
