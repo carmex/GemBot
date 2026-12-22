@@ -25,8 +25,102 @@ import { Content, Part } from '@google/generative-ai';
 import { buildUserPrompt, isCommentedMessage, extractUrls, isImageUrl } from '../features/utils';
 import { FeatureRequestHandler } from '../features/feature-request';
 import { userManager } from '../features/user-manager';
+import { extractYouTubeVideos, extractYouTubeVideoId, isYouTubeUrl, YouTubeVideoRef } from '../features/tools/youtube';
 
 const processedEvents = new Set<string>();
+
+/**
+ * Returns true if the message contains at least one YouTube link and no
+ * substantive accompanying text or non-YouTube URLs.
+ */
+export function isPureYouTubeMessage(text: string, botUserId?: string): boolean {
+    if (!text) return false;
+    if (extractYouTubeVideos(text).length === 0) return false;
+
+    let remaining = text;
+    if (botUserId) {
+        const botMentionRegex = new RegExp(`<@${botUserId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}>`, 'g');
+        remaining = remaining.replace(botMentionRegex, ' ');
+    }
+    remaining = remaining.replace(/^\s*<@[^>]+>\s*/, ' ');
+
+    // Strip Slack-formatted links only if they are valid YouTube video URLs
+    remaining = remaining.replace(/<(https?:\/\/[^>|]+)(?:\|[^>]+)?>/g, (match, url: string) => {
+        return isYouTubeUrl(url) ? ' ' : match;
+    });
+
+    // Strip plain URLs only if they are valid YouTube video URLs
+    remaining = remaining.replace(/https?:\/\/[^\s<>]+/g, (match) => {
+        const cleaned = match.replace(/[.,;)!]+$/, '');
+        return isYouTubeUrl(cleaned) ? ' ' : match;
+    });
+
+    return remaining.replace(/[\s\-:.!]+/g, '') === '';
+}
+
+/**
+ * Enriches a user prompt with pre-computed YouTube video summary context
+ * and instructs the model never to suppress the response.
+ */
+export function buildYouTubeEnrichedPrompt(userPrompt: string, summaryText: string): string {
+    return `${userPrompt}\n\n[YouTube Video Summary Context]\n${summaryText}\n\n[Instruction: A YouTube link was posted. Your response MUST include a concise summary of the linked video(s) and address any question or comment from the user. Do NOT respond with <DO_NOT_RESPOND>.]`;
+}
+
+async function runWithWorkingReaction<T>(
+    client: any,
+    channel: string,
+    ts: string,
+    fn: () => Promise<T>
+): Promise<T> {
+    let added = false;
+    try {
+        await client.reactions.add({
+            name: 'hourglass_flowing_sand',
+            channel,
+            timestamp: ts,
+        });
+        added = true;
+    } catch {
+        // Best-effort reaction
+    }
+    try {
+        return await fn();
+    } finally {
+        if (added) {
+            try {
+                await client.reactions.remove({
+                    name: 'hourglass_flowing_sand',
+                    channel,
+                    timestamp: ts,
+                });
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+    }
+}
+
+async function postYouTubeAutoSummary(
+    videos: YouTubeVideoRef[],
+    channel: string,
+    messageTs: string,
+    replyThreadTs: string,
+    client: any,
+    say: any,
+    aiHandler: AIHandler
+): Promise<string> {
+    const result = await runWithWorkingReaction(
+        client,
+        channel,
+        messageTs,
+        () => aiHandler.summarizeYouTubeVideos(videos)
+    );
+    await say({
+        text: result.formattedText,
+        thread_ts: replyThreadTs,
+    });
+    return result.formattedText;
+}
 
 async function collectImageParts(text: string | undefined, files: any[] | undefined, aiHandler: AIHandler): Promise<Part[]> {
     const imageParts: Part[] = [];
@@ -47,6 +141,9 @@ async function collectImageParts(text: string | undefined, files: any[] | undefi
     if (text) {
         const urls = extractUrls(text);
         for (const url of urls) {
+            if (extractYouTubeVideoId(url) !== null) {
+                continue;
+            }
             try {
                 if (await isImageUrl(url)) {
                     const imagePart = await aiHandler.processImageFromUrl(url);
@@ -92,6 +189,7 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
 
         // Resolve user name
         const userName = await userManager.getUserName(event.user, client);
+        const youtubeVideos = config.youtube.autoSummarize ? extractYouTubeVideos(prompt) : [];
 
         // Mentioned in a thread
         if (event.thread_ts) {
@@ -103,6 +201,52 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
             try {
                 const history = await aiHandler.historyBuilder!.buildHistoryFromThread(event.channel, event.thread_ts, event.ts, client, context.botUserId);
                 const userPrompt = buildUserPrompt({ channel: event.channel, user: event.user, userName, text: prompt });
+
+                if (youtubeVideos.length > 0 && isPureYouTubeMessage(prompt, context.botUserId)) {
+                    const summaryText = await postYouTubeAutoSummary(
+                        youtubeVideos,
+                        event.channel,
+                        event.ts,
+                        event.thread_ts,
+                        client,
+                        say,
+                        aiHandler
+                    );
+                    const finalHistory: Content[] = [
+                        ...history,
+                        { role: 'user', parts: [{ text: userPrompt }] },
+                        { role: 'assistant', parts: [{ text: summaryText }] },
+                    ];
+                    saveThreadHistory(event.thread_ts, event.channel, finalHistory);
+                    return;
+                }
+
+                if (youtubeVideos.length > 0) {
+                    const ytResult = await runWithWorkingReaction(
+                        client,
+                        event.channel,
+                        event.ts,
+                        () => aiHandler.summarizeYouTubeVideos(youtubeVideos)
+                    );
+                    const enrichedPrompt = buildYouTubeEnrichedPrompt(userPrompt, ytResult.formattedText);
+                    const imageParts = await collectImageParts(prompt, (event as any).files, aiHandler);
+                    const question: string | Part[] = imageParts.length > 0 ? [{ text: enrichedPrompt }, ...imageParts] : enrichedPrompt;
+
+                    const response = await aiHandler.processAIQuestion(question, history, event.channel, event.thread_ts, event.user);
+                    const trimmed = response.text.trim();
+                    const finalText = (!trimmed || trimmed.includes('<DO_NOT_RESPOND>'))
+                        ? ytResult.formattedText
+                        : response.text;
+                    await say({ text: finalText, thread_ts: event.thread_ts });
+
+                    const finalHistory: Content[] = [
+                        ...history,
+                        { role: 'user', parts: [{ text: userPrompt }] },
+                        { role: 'assistant', parts: [{ text: finalText }] },
+                    ];
+                    saveThreadHistory(event.thread_ts, event.channel, finalHistory);
+                    return;
+                }
 
                 const imageParts = await collectImageParts(prompt, (event as any).files, aiHandler);
                 const question: string | Part[] = imageParts.length > 0 ? [{ text: userPrompt }, ...imageParts] : userPrompt;
@@ -137,9 +281,42 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
         const rpgMode = aiHandler.rpgEnabledChannels.get(event.channel);
         if (rpgMode === 'player') {
             try {
+                if (youtubeVideos.length > 0 && isPureYouTubeMessage(prompt, context.botUserId)) {
+                    await postYouTubeAutoSummary(
+                        youtubeVideos,
+                        event.channel,
+                        event.ts,
+                        event.ts,
+                        client,
+                        say,
+                        aiHandler
+                    );
+                    return;
+                }
+
                 const history = await aiHandler.historyBuilder!.buildHistorySinceLastBotMessage(event.channel, client, context.botUserId);
                 const userName = await userManager.getUserName(event.user, client);
                 const userPrompt = buildUserPrompt({ channel: event.channel, user: event.user, userName, text: prompt });
+
+                if (youtubeVideos.length > 0) {
+                    const ytResult = await runWithWorkingReaction(
+                        client,
+                        event.channel,
+                        event.ts,
+                        () => aiHandler.summarizeYouTubeVideos(youtubeVideos)
+                    );
+                    const enrichedPrompt = buildYouTubeEnrichedPrompt(userPrompt, ytResult.formattedText);
+                    const imageParts = await collectImageParts(prompt, (event as any).files, aiHandler);
+                    const question: string | Part[] = imageParts.length > 0 ? [{ text: enrichedPrompt }, ...imageParts] : enrichedPrompt;
+
+                    const response = await aiHandler.processAIQuestion(question, history, event.channel, event.thread_ts, event.user);
+                    const trimmed = response.text.trim();
+                    const finalText = (!trimmed || trimmed.includes('<DO_NOT_RESPOND>'))
+                        ? ytResult.formattedText
+                        : response.text;
+                    await say({ text: finalText });
+                    return;
+                }
 
                 const imageParts = await collectImageParts(prompt, (event as any).files, aiHandler);
                 const question: string | Part[] = imageParts.length > 0 ? [{ text: userPrompt }, ...imageParts] : userPrompt;
@@ -158,6 +335,53 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
             try {
                 const userName = await userManager.getUserName(event.user, client);
                 const userPrompt = buildUserPrompt({ channel: event.channel, user: event.user, userName, text: prompt });
+
+                if (youtubeVideos.length > 0 && isPureYouTubeMessage(prompt, context.botUserId)) {
+                    const summaryText = await postYouTubeAutoSummary(
+                        youtubeVideos,
+                        event.channel,
+                        event.ts,
+                        event.ts,
+                        client,
+                        say,
+                        aiHandler
+                    );
+                    const finalHistory: Content[] = [
+                        { role: 'user', parts: [{ text: userPrompt }] },
+                        { role: 'assistant', parts: [{ text: summaryText }] },
+                    ];
+                    saveThreadHistory(event.ts, event.channel, finalHistory);
+                    return;
+                }
+
+                if (youtubeVideos.length > 0) {
+                    const ytResult = await runWithWorkingReaction(
+                        client,
+                        event.channel,
+                        event.ts,
+                        () => aiHandler.summarizeYouTubeVideos(youtubeVideos)
+                    );
+                    const enrichedPrompt = buildYouTubeEnrichedPrompt(userPrompt, ytResult.formattedText);
+                    const imageParts = await collectImageParts(prompt, (event as any).files, aiHandler);
+                    const question: string | Part[] = imageParts.length > 0 ? [{ text: enrichedPrompt }, ...imageParts] : enrichedPrompt;
+
+                    const response = await aiHandler.processAIQuestion(question, [], event.channel, event.ts, event.user);
+                    const trimmed = response.text.trim();
+                    const finalText = (!trimmed || trimmed.includes('<DO_NOT_RESPOND>'))
+                        ? ytResult.formattedText
+                        : response.text;
+                    await say({
+                        text: `${finalText}`,
+                        thread_ts: event.ts,
+                    });
+
+                    const finalHistory: Content[] = [
+                        { role: 'user', parts: [{ text: userPrompt }] },
+                        { role: 'assistant', parts: [{ text: finalText }] },
+                    ];
+                    saveThreadHistory(event.ts, event.channel, finalHistory);
+                    return;
+                }
 
                 const imageParts = await collectImageParts(prompt, (event as any).files, aiHandler);
                 const question: string | Part[] = imageParts.length > 0 ? [{ text: userPrompt }, ...imageParts] : userPrompt;
@@ -222,24 +446,6 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
                 }
             }
 
-            const health = providerHealth();
-            if (health && !health.ok) {
-                const shouldHaveTriggered =
-                    ('thread_ts' in message && (message as any).thread_ts && (message.text?.length ?? 0) > 5) ||
-                    aiHandler.enabledChannels.has(message.channel) ||
-                    aiHandler.rpgEnabledChannels.has(message.channel);
-
-                if (shouldHaveTriggered) {
-                    const now = new Date().getTime();
-                    const lastWarning = aiHandler.lastWarningTimestamp.get(message.channel);
-                    if (!lastWarning || now - lastWarning > 5 * 60 * 1000) {
-                        await say({ text: `AI features are not available: ${health.reason}` });
-                        aiHandler.lastWarningTimestamp.set(message.channel, now);
-                    }
-                }
-                return;
-            }
-
             if (!('user' in message) || !message.user || !context.botUserId) {
                 return;
             }
@@ -249,6 +455,31 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
             }
 
             if (message.user === context.botUserId) {
+                return;
+            }
+
+            if ('bot_id' in message && Boolean((message as any).bot_id)) {
+                return;
+            }
+
+            const youtubeVideos = config.youtube.autoSummarize ? extractYouTubeVideos(message.text) : [];
+
+            const health = providerHealth();
+            if (health && !health.ok) {
+                const shouldHaveTriggered =
+                    ('thread_ts' in message && (message as any).thread_ts && (message.text?.length ?? 0) > 5) ||
+                    aiHandler.enabledChannels.has(message.channel) ||
+                    aiHandler.rpgEnabledChannels.has(message.channel) ||
+                    youtubeVideos.length > 0;
+
+                if (shouldHaveTriggered) {
+                    const now = new Date().getTime();
+                    const lastWarning = aiHandler.lastWarningTimestamp.get(message.channel);
+                    if (!lastWarning || now - lastWarning > 5 * 60 * 1000) {
+                        await say({ text: `AI features are not available: ${health.reason}` });
+                        aiHandler.lastWarningTimestamp.set(message.channel, now);
+                    }
+                }
                 return;
             }
 
@@ -267,6 +498,53 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
                     try {
                         const userName = await userManager.getUserName(message.user, client);
                         const userPrompt = buildUserPrompt({ channel: message.channel, user: message.user, userName, text: prompt });
+
+                        if (youtubeVideos.length > 0 && isPureYouTubeMessage(prompt, context.botUserId)) {
+                            const summaryText = await postYouTubeAutoSummary(
+                                youtubeVideos,
+                                message.channel,
+                                message.ts,
+                                message.ts,
+                                client,
+                                say,
+                                aiHandler
+                            );
+                            const finalHistory: Content[] = [
+                                { role: 'user', parts: [{ text: userPrompt }] },
+                                { role: 'assistant', parts: [{ text: summaryText }] },
+                            ];
+                            saveThreadHistory(message.ts, message.channel, finalHistory);
+                            return;
+                        }
+
+                        if (youtubeVideos.length > 0) {
+                            const ytResult = await runWithWorkingReaction(
+                                client,
+                                message.channel,
+                                message.ts,
+                                () => aiHandler.summarizeYouTubeVideos(youtubeVideos)
+                            );
+                            const enrichedPrompt = buildYouTubeEnrichedPrompt(userPrompt, ytResult.formattedText);
+                            const imageParts = await collectImageParts(prompt, (message as any).files, aiHandler);
+                            const question: string | Part[] = imageParts.length > 0 ? [{ text: enrichedPrompt }, ...imageParts] : enrichedPrompt;
+                            const response = await aiHandler.processAIQuestion(question, [], message.channel, message.ts, message.user);
+                            const trimmed = response.text.trim();
+                            const finalText = (!trimmed || trimmed.includes('<DO_NOT_RESPOND>'))
+                                ? ytResult.formattedText
+                                : response.text;
+                            await say({
+                                text: finalText,
+                                thread_ts: message.ts,
+                            });
+
+                            const finalHistory: Content[] = [
+                                { role: 'user', parts: [{ text: userPrompt }] },
+                                { role: 'assistant', parts: [{ text: finalText }] },
+                            ];
+                            saveThreadHistory(message.ts, message.channel, finalHistory);
+                            return;
+                        }
+
                         const imageParts = await collectImageParts(prompt, (message as any).files, aiHandler);
                         const question: string | Part[] = imageParts.length > 0 ? [{ text: userPrompt }, ...imageParts] : userPrompt;
                         const response = await aiHandler.processAIQuestion(question, [], message.channel, message.ts, message.user);
@@ -305,15 +583,45 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
             if ('thread_ts' in message && (message as any).thread_ts) {
                 const threadTs = (message as any).thread_ts;
                 const threadKey = `${message.channel}-${threadTs}`;
-                if (aiHandler.disabledThreads.has(threadKey) || rpgMode === 'gm') {
+                if (aiHandler.disabledThreads.has(threadKey)) {
                     return;
                 }
 
-                if (message.user === context.botUserId) {
+                if (rpgMode === 'gm') {
+                    if (youtubeVideos.length > 0) {
+                        try {
+                            await postYouTubeAutoSummary(
+                                youtubeVideos,
+                                message.channel,
+                                message.ts,
+                                threadTs,
+                                client,
+                                say,
+                                aiHandler
+                            );
+                        } catch (error) {
+                            console.error('Error summarizing YouTube link in RPG GM thread:', error);
+                        }
+                    }
                     return;
                 }
 
                 if (!getThreadHistory(threadTs)) {
+                    if (youtubeVideos.length > 0) {
+                        try {
+                            await postYouTubeAutoSummary(
+                                youtubeVideos,
+                                message.channel,
+                                message.ts,
+                                threadTs,
+                                client,
+                                say,
+                                aiHandler
+                            );
+                        } catch (error) {
+                            console.error('Error summarizing YouTube link in untracked thread:', error);
+                        }
+                    }
                     return;
                 }
 
@@ -333,6 +641,25 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
                         userName,
                         text: message.text,
                     });
+
+                    if (youtubeVideos.length > 0 && isPureYouTubeMessage(message.text, context.botUserId)) {
+                        const summaryText = await postYouTubeAutoSummary(
+                            youtubeVideos,
+                            message.channel,
+                            message.ts,
+                            threadTs,
+                            client,
+                            say,
+                            aiHandler
+                        );
+                        const finalHistory: Content[] = [
+                            ...history,
+                            { role: 'user', parts: [{ text: userPrompt }] },
+                            { role: 'assistant', parts: [{ text: summaryText }] },
+                        ];
+                        saveThreadHistory(threadTs, message.channel, finalHistory);
+                        return;
+                    }
 
                     // Check if we need to summarize based on hysteresis
                     const historyText = history.map(h => h.parts?.[0]?.text || '').join('\n');
@@ -379,6 +706,33 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
                         }
                     }
 
+                    if (youtubeVideos.length > 0) {
+                        const ytResult = await runWithWorkingReaction(
+                            client,
+                            message.channel,
+                            message.ts,
+                            () => aiHandler.summarizeYouTubeVideos(youtubeVideos)
+                        );
+                        const enrichedPrompt = buildYouTubeEnrichedPrompt(userPrompt, ytResult.formattedText);
+                        const imageParts = await collectImageParts(message.text, (message as any).files, aiHandler);
+                        const question: string | Part[] = imageParts.length > 0 ? [{ text: enrichedPrompt }, ...imageParts] : enrichedPrompt;
+
+                        const response = await aiHandler.processAIQuestion(question, history, message.channel, threadTs, message.user);
+                        const trimmed = response.text.trim();
+                        const finalText = (!trimmed || trimmed.includes('<DO_NOT_RESPOND>'))
+                            ? ytResult.formattedText
+                            : response.text;
+                        await say({ text: finalText, thread_ts: threadTs });
+
+                        const finalHistory: Content[] = [
+                            ...history,
+                            { role: 'user', parts: [{ text: userPrompt }] },
+                            { role: 'assistant', parts: [{ text: finalText }] },
+                        ];
+                        saveThreadHistory(threadTs, message.channel, finalHistory);
+                        return;
+                    }
+
                     const imageParts = await collectImageParts(message.text, (message as any).files, aiHandler);
                     const question: string | Part[] = imageParts.length > 0 ? [{ text: userPrompt }, ...imageParts] : userPrompt;
 
@@ -411,15 +765,20 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
             }
 
             if (aiHandler.enabledChannels.has(message.channel)) {
-
-                if (typeof message.user !== 'string' || typeof message.text !== 'string') {
-                    return;
-                }
-
-                if (message.user === context.botUserId) {
-                    return;
-                }
                 try {
+                    if (youtubeVideos.length > 0 && isPureYouTubeMessage(message.text, context.botUserId)) {
+                        await postYouTubeAutoSummary(
+                            youtubeVideos,
+                            message.channel,
+                            message.ts,
+                            message.ts,
+                            client,
+                            say,
+                            aiHandler
+                        );
+                        return;
+                    }
+
                     const history = await aiHandler.historyBuilder!.buildHistoryFromChannel(
                         message.channel,
                         message.ts,
@@ -433,6 +792,26 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
                         userName,
                         text: message.text,
                     });
+
+                    if (youtubeVideos.length > 0) {
+                        const ytResult = await runWithWorkingReaction(
+                            client,
+                            message.channel,
+                            message.ts,
+                            () => aiHandler.summarizeYouTubeVideos(youtubeVideos)
+                        );
+                        const enrichedPrompt = buildYouTubeEnrichedPrompt(userPrompt, ytResult.formattedText);
+                        const imageParts = await collectImageParts(message.text, (message as any).files, aiHandler);
+                        const question: string | Part[] = imageParts.length > 0 ? [{ text: enrichedPrompt }, ...imageParts] : enrichedPrompt;
+
+                        const response = await aiHandler.processAIQuestion(question, history, message.channel, message.ts, message.user);
+                        const trimmed = response.text.trim();
+                        const finalText = (!trimmed || trimmed.includes('<DO_NOT_RESPOND>'))
+                            ? ytResult.formattedText
+                            : response.text;
+                        await say({ text: finalText, thread_ts: message.ts });
+                        return;
+                    }
 
                     const imageParts = await collectImageParts(message.text, (message as any).files, aiHandler);
                     const question: string | Part[] = imageParts.length > 0 ? [{ text: userPrompt }, ...imageParts] : userPrompt;
@@ -458,11 +837,20 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
             }
 
             if (rpgMode === 'gm') {
-                if (typeof message.user !== 'string' || typeof message.text !== 'string') {
-                    return;
-                }
-
-                if (message.user === context.botUserId) {
+                if (youtubeVideos.length > 0) {
+                    try {
+                        await postYouTubeAutoSummary(
+                            youtubeVideos,
+                            message.channel,
+                            message.ts,
+                            message.ts,
+                            client,
+                            say,
+                            aiHandler
+                        );
+                    } catch (error) {
+                        console.error('Error summarizing YouTube link in RPG GM channel:', error);
+                    }
                     return;
                 }
                 try {
@@ -498,6 +886,24 @@ export const registerEventListeners = (app: App, aiHandler: AIHandler) => {
                     }
                 } catch (error) {
                     console.error('Error in RPG GM handler:', error);
+                }
+                return;
+            }
+
+            // Default fallthrough: standard channel message with YouTube link(s)
+            if (youtubeVideos.length > 0) {
+                try {
+                    await postYouTubeAutoSummary(
+                        youtubeVideos,
+                        message.channel,
+                        message.ts,
+                        message.ts,
+                        client,
+                        say,
+                        aiHandler
+                    );
+                } catch (error) {
+                    console.error('Error auto-summarizing YouTube link in channel:', error);
                 }
             }
         }
