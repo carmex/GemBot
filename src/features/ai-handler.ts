@@ -24,6 +24,8 @@ import path from 'path';
 import fetch from 'node-fetch';
 import { ImageGenerator, GenerateImageOptions, ImageGenerationResult } from './image-generator';
 import { Summarizer } from './summarizer';
+import { YouTubeSummarizer, MultiVideoSummaryResult, VideoSummaryResult } from './youtube-summarizer';
+import { YouTubeVideoRef } from './tools/youtube';
 import { registerWatchlistCommands } from '../commands/watchlist';
 import { registerFinancialCommands } from '../commands/financial';
 import { registerMemeCommands } from '../commands/meme';
@@ -90,6 +92,7 @@ export class AIHandler {
     private provider = createProvider();
     private threadSummariesFilePath: string;
     private summarizer?: Summarizer;
+    private youtubeSummarizer?: YouTubeSummarizer;
     private imageGenerator?: ImageGenerator;
     public mcpClientManager: McpClientManager;
 
@@ -144,6 +147,7 @@ export class AIHandler {
         }
 
         this.summarizer = new Summarizer(this.provider, config, this.threadSummariesFilePath, this.summarizationSystemPrompt);
+        this.youtubeSummarizer = new YouTubeSummarizer(this.provider, this.summarizer, config);
 
         this.initializeListeners();
         this.loadEnabledChannels();
@@ -184,6 +188,14 @@ export class AIHandler {
 
     public async summarizeConversation(messages: Content[], threadId: string): Promise<string> {
         return this.summarizer!.summarizeConversation(messages, threadId);
+    }
+
+    public async summarizeYouTubeVideo(video: YouTubeVideoRef): Promise<VideoSummaryResult> {
+        return this.youtubeSummarizer!.summarizeVideo(video);
+    }
+
+    public async summarizeYouTubeVideos(videos: YouTubeVideoRef[]): Promise<MultiVideoSummaryResult> {
+        return this.youtubeSummarizer!.summarizeVideos(videos);
     }
 
     private initializeListeners(): void {

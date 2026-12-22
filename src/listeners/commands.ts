@@ -1224,6 +1224,7 @@ ${formatInventory(character.inventory)}
 *AI & Fun*
 • \`@<BotName> <prompt>\`: Mention the bot in a channel to start a new threaded conversation, or in an existing thread to have it join with context.
 • \`@<BotName> feature request\`: Start an interactive automated feature request workflow to plan, code, test, and submit a PR.
+• Posting any YouTube link: Automatically summarizes the linked video in a thread reply.
 • \`!image <prompt>\`: Generates an image based on your text prompt using Imagen 4.
 • \`!meme list\`: Lists popular meme templates.
 • \`!meme search <term>\`: Search for meme templates.

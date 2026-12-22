@@ -88,6 +88,11 @@ export interface Config {
         serpapiApiKey?: string;
         maxFetchAttempts: number;
     };
+    youtube: {
+        apiKey?: string;
+        autoSummarize: boolean;
+        maxVideosPerMessage: number;
+    };
     wikipedia: {
         userAgent: string;
     };
@@ -194,6 +199,11 @@ export const config: Config = {
         googleCxId: process.env.GOOGLE_CX_ID,
         serpapiApiKey: process.env.SERPAPI_API_KEY,
         maxFetchAttempts: parseInt(process.env.MAX_FETCH_ATTEMPTS || '3', 10),
+    },
+    youtube: {
+        apiKey: process.env.YOUTUBE_API_KEY || process.env.GOOGLE_API_KEY || undefined,
+        autoSummarize: process.env.YOUTUBE_AUTO_SUMMARIZE !== 'false',
+        maxVideosPerMessage: Math.max(1, parseInt(process.env.YOUTUBE_MAX_VIDEOS_PER_MESSAGE || '3', 10) || 3),
     },
     wikipedia: {
         userAgent: 'GemBot/1.0 (https://github.com/carmex/GemBot; carmex@gmail.com)',
