@@ -33,6 +33,7 @@ import {sendMorningGreeting} from '../features/utils';
 import { getStockCandles, getCryptoCandles, generateChart } from '../features/stock-charts';
 import { fetchUrbanDefinitions, formatUrbanDefinitions, generateUrbanImagePrompt } from '../features/urban-dictionary';
 import { fetchDictionaryEntry, generateDictionaryImagePrompt, formatDictionaryEntry } from '../features/dictionary';
+import { fetchWikipediaSummary, formatWikipediaMessage } from '../features/wikipedia';
 import { userManager } from '../features/user-manager';
 import { upsertSubscription, removeSubscription, updateLastSentDate } from '../features/tidbit-db';
 import { generateTidbitsWithBlocks } from '../features/tidbit-generator';
@@ -354,17 +355,22 @@ _Costs are estimates only and should not be used for billing purposes._`;
         }
     });
 
-    app.message(/^!w (.+)/i, async ({message, context, client}) => {
+    app.message(/^!w\s+(.+)/i, async ({message, context, client}) => {
         if (!('user' in message) || !message.user || !context.matches?.[1]) return;
         const searchTerm = context.matches[1].trim();
+        if (!searchTerm) return;
         const threadTs = 'thread_ts' in message ? message.thread_ts : undefined;
         try {
-            const title = searchTerm.replace(/ /g, '_');
-            const url = `https://en.wikipedia.org/wiki/${encodeURIComponent(title)}`;
+            const result = await fetchWikipediaSummary(searchTerm, {
+                userAgent: config.wikipedia.userAgent,
+            });
+            const text = formatWikipediaMessage(result);
+            const hasBlurb = result.status === 'found' && Boolean(result.article.extract);
             await client.chat.postMessage({
                 channel: message.channel,
-                text: `Wikipedia entry for "${searchTerm}": ${url}`,
+                text,
                 thread_ts: threadTs,
+                ...(hasBlurb ? { unfurl_links: false, unfurl_media: false } : {}),
             });
         } catch (error) {
             console.error('Error in !w handler:', error);
@@ -1231,7 +1237,7 @@ ${formatInventory(character.inventory)}
 • \`!meme <template> <text1> [| text2 ...]\`: Generates a meme. Multi-panel memes are supported using \`|\`.
 • \`gis [flags][#] <term>\`: Search Google Images (flags: \`g\`, \`t\`, \`i\`, \`a\` (gif), \`m\`, \`l\`; e.g., \`gis dogs\`, \`gisa 2 cats\`).
 • \`!gis mode <upload|url>\`: Switch GIS mode between uploading image files (only if rated 0 for safety) or posting URLs.
-• \`!w <search term>\`: Look up a Wikipedia entry for the given term.
+• \`!w <search term>\`: Look up a Wikipedia entry and its introductory blurb for the given term.
 • \`!ud <term>\` or \`!urban <term>\`: Get definitions from Urban Dictionary.
 • \`!up <term>\`: Get definitions from Urban Dictionary, and generate a related image.
 • \`!dict <word>\` or \`!dictionary <word>\`: Look up definition, pronunciation, etymology, and demonym for a word.
